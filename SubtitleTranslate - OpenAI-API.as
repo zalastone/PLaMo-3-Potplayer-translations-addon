@@ -7,10 +7,14 @@
 */
 
 /* ========================  核心用户配置区  ======================== */
-string CFG_API_URL = "";              // Example 示例: http://127.0.0.1:8000/v1/chat/completions
+// PLaMo 3 Translate (GGUF) via llama.cpp server. Start the server first, e.g.:
+//   llama-server -m plamo-3-translate-0.8b-Q4_K_M.gguf -c 16384 --port 8000 --alias plamo-3-translate --jinja --no-prefill-assistant -ngl 99
+// The model name in PotPlayer's login dialog must match --alias above.
+string CFG_API_URL = "http://127.0.0.1:8000/v1/chat/completions";
 string CFG_DEFAULT_API_KEY = "";      // Optional 默认留空: set it in PotPlayer login dialog / 登录时填写
-string CFG_DEFAULT_MODEL_NAME = "";   // Optional 默认留空: set it in PotPlayer login dialog / 登录时填写
-float  OVERRIDE_TEMPERATURE = -1.0;  // Use model default when <0 / 小于 0 时使用模型默认温度
+string CFG_DEFAULT_MODEL_NAME = "plamo-3-translate";
+float  OVERRIDE_TEMPERATURE = 0.0;   // PLaMo is a translation model: greedy decoding (temp 0)
+int    CFG_MAX_TOKENS = 512;
 
 bool  CTX_ENABLE              = true;
 int   CTX_MAX_ITEMS           = 6;
@@ -19,9 +23,9 @@ bool  CTX_INCLUDE_TRANSLATION = true;   // Store paired samples safely 记“原
 
 /* ======================  插件元信息（重命名） ====================== */
 string GetTitle() {
-    return "{$CP949=PotPlayer OpenAI 호환 번역$}{$CP950=PotPlayer OpenAI 兼容翻譯$}{$CP0=PotPlayer OpenAI-Compatible Translate$}";
+    return "{$CP949=PotPlayer OpenAI 호환 번역$}{$CP950=PotPlayer OpenAI 兼容翻譯$}{$CP0=PotPlayer OpenAI-Compatible Translate (PLaMo 3)$}";
 }
-string GetVersion() { return "1.2"; }
+string GetVersion() { return "1.3"; }
 string GetDesc() {
     return "{$CP949=OpenAI 호환 API 연동 실시간 자막 번역$}"
            "{$CP950=透過 OpenAI 兼容 API 進行實時字幕翻譯$}"
@@ -94,8 +98,32 @@ string TrimBoth(const string &in s){
     if(R<L) return "";
     return s.substr(L,R-L+1);
 }
+// Map a PotPlayer language code to a PLaMo 3 Translate code ("" = unsupported/auto).
+// PLaMo only accepts lowercase codes such as "en", "ja", "zh-hans", "zh-hant";
+// PotPlayer's "zh-CN"/"zh-TW" are rejected by its chat template with HTTP 400.
+string PlamoCode(const string &in code){
+    string c = TrimBoth(code);
+    c.MakeLower();
+    if(c=="" || c=="auto") return "";
+    if(c=="zh" || c=="zh-cn" || c=="zh-hans" || c=="zh-sg") return "zh-hans";
+    if(c=="zh-tw" || c=="zh-hk" || c=="zh-hant") return "zh-hant";
+    if(c=="jw") return "jv";
+    if(c=="iw") return "he";
+    if(c=="in") return "id";
+    array<string> sup = {"ar","az","be","bg","bn","ca","ceb","de","en","es","et","eu","fa","fr","gu","he","hi","hr","hu","hy","id","it","ja","jv","ka","kk","km","ko","lt","lv","ml","mr","ms","my","ne","nl","pa","pl","ru","si","sk","sl","sr","sw","ta","te","th","tl","ur","uz","vi"};
+    for(uint i=0;i<sup.length();i++) if(sup[i]==c) return c;
+    return "";
+}
 string NormalizeTranslation(const string &in raw){
     string t = TrimBoth(raw);
+    // Defensive: cut any leaked PFML3 stop tags (request also sets "stop").
+    array<string> tags = {"<|plamo:tag|>","<|plamo:bos|>"};
+    for(uint ti=0;ti<tags.length();ti++){
+        string tag = tags[ti];
+        for(int k=0;k+int(tag.length())<=int(t.length());k++){
+            if(t.substr(k,tag.length())==tag){ t = TrimBoth(t.substr(0,k)); break; }
+        }
+    }
     while(t.length()>=2 && (t.substr(0,2)=="**" || t.substr(0,2)=="__")) t = TrimBoth(t.substr(2));
     while(t.length()>=2 && (t.substr(t.length()-2,2)=="**" || t.substr(t.length()-2,2)=="__")) t = TrimBoth(t.substr(0,t.length()-2));
     if(t.length()>=6 && t.substr(0,3)=="```" && t.substr(t.length()-3,3)=="```") t = TrimBoth(t.substr(3, t.length()-6));
@@ -217,15 +245,19 @@ string Translate(string Text, string &in SrcLang, string &in DstLang){
     string UNICODE_RLE="\u202B";
     if(SrcLang == "" || SrcLang=="{$CP949=자동 감지$}{$CP950=自動檢測$}{$CP0=Auto Detect$}") SrcLang="";
 
-    string system_prompt = "你是一名专业的影视字幕译者。将用户提供的字幕文本";
-    if(SrcLang != "") system_prompt += "从" + SrcLang;
-    system_prompt += "翻译成" + DstLang + "。严格遵守：\n";
-    system_prompt += "1) 仅输出译文，不要任何解释或前后缀（禁止输出“翻译：/译文：/Translation:”等标签）；\n";
-    system_prompt += "2) 不能使用引号、星号、代码块或 Markdown 标记包裹译文；\n";
-    system_prompt += "3) 保留时间码/人名/括号/行内标签与顺序；\n";
-    system_prompt += "4) 术语、人名保持前后一致；\n";
-    system_prompt += "5) 口语可微调以通顺，但不得增删事实；\n";
-    system_prompt += "6) 输入若为空或仅为标签，则原样返回。";
+    // PLaMo 3 Translate is NOT instruction-tuned: a normal chat system prompt is
+    // ignored (it becomes reference context) and, with no target_lang, the model
+    // only auto-switches ja<->en. Settings must go in a leading "[plamo-translate]"
+    // system message (works with llama.cpp / LM Studio / Ollama) and, additionally,
+    // in chat_template_kwargs (llama.cpp --jinja; takes precedence when present).
+    string dst_code = PlamoCode(DstLang);
+    if(dst_code == ""){
+        HostPrintUTF8("{$CP0=PLaMo 3 Translate does not support this target language: $}" + DstLang + "\n");
+        return "";
+    }
+    string src_code = PlamoCode(SrcLang); // "" = let the model detect the source language
+    string system_prompt = "[plamo-translate]\ntarget_lang=" + dst_code;
+    if(src_code != "") system_prompt += "\nsource_lang=" + src_code;
 
     string user_content = Text; // Send source only 只发原文
 
@@ -236,10 +268,15 @@ string Translate(string Text, string &in SrcLang, string &in DstLang){
     string messages_json="["; for(uint i=0;i<msgs.length();i++){ messages_json+=msgs[i]; if(i+1<msgs.length()) messages_json+=","; } messages_json+="]";
 
     string opt=""; if(OVERRIDE_TEMPERATURE>=0.0f){ opt += "\"temperature\":"+("" + OVERRIDE_TEMPERATURE)+","; }
+    string kwargs = "\"target_lang\":\""+dst_code+"\"";
+    if(src_code != "") kwargs += ",\"source_lang\":\""+src_code+"\"";
     string requestData = "{"
         "\"model\":\""+JsonEscape(selected_model)+"\","
         "\"messages\":"+messages_json+","
         + opt +
+        "\"max_tokens\":"+("" + CFG_MAX_TOKENS)+","
+        "\"stop\":[\"<|plamo:tag|>\",\"<|plamo:bos|>\"],"
+        "\"chat_template_kwargs\":{"+kwargs+"},"
         "\"stream\":false"
     "}";
 
@@ -260,7 +297,9 @@ string Translate(string Text, string &in SrcLang, string &in DstLang){
         PushCtx(Text, translated); // Save cleaned pair to ctx 用净化后文本入库
         return translated;
     }
-    HostPrintUTF8("{$CP0=Translation failed.$}\n");
+    HostPrintUTF8("{$CP0=Translation failed. Server response: $}\n");
+    int show_n = int(resp.length()); if(show_n>300) show_n=300;
+    if(show_n>0) HostPrintUTF8(resp.substr(0,show_n) + "\n");
     return "";
 }
 
